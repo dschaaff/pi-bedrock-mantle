@@ -1,0 +1,475 @@
+/**
+ * Amazon Bedrock Mantle provider for pi — OpenAI GPT-5.5 / GPT-5.6.
+ *
+ * Bedrock's Mantle endpoint serves OpenAI's GPT-5.x models over an
+ * OpenAI-*Responses*-compatible API at
+ * `https://bedrock-mantle.<region>.api.aws/openai/v1`. The built-in
+ * `amazon-bedrock` provider can't reach it (it speaks Converse), which is what
+ * https://github.com/earendil-works/pi/issues/5363 and
+ * https://github.com/earendil-works/pi/pull/6216 are about.
+ *
+ * The wire format is plain OpenAI Responses, so the only thing pi is missing is
+ * AWS auth: Mantle wants SigV4 (service `bedrock-mantle`) over the request body,
+ * and pi's `openai-responses` API only knows how to send a static bearer token.
+ *
+ * Rather than reimplement message conversion and stream handling (pi's internal
+ * `api/*` modules are not importable from extensions, and would break in the
+ * compiled binary), this extension starts a tiny loopback proxy that signs each
+ * request and forwards it to Mantle, then registers a normal `openai-responses`
+ * provider pointed at the proxy. pi's native code path handles reasoning
+ * summaries, encrypted reasoning replay, tool calls, usage and cost; the proxy
+ * only rewrites auth and drops request fields Mantle rejects.
+ *
+ * Auth resolution, in order:
+ *   1. `AWS_BEARER_TOKEN_BEDROCK` (long-lived Bedrock API key) → bearer
+ *   2. SigV4 via the default AWS credential chain (`AWS_PROFILE`, env creds,
+ *      SSO cache, ECS/EKS/IMDS roles)
+ *
+ * Install:
+ *   pi install /path/to/pi-bedrock-mantle      # or: pi -e /path/to/pi-bedrock-mantle
+ *   pi --provider amazon-bedrock-mantle --model openai.gpt-5.6-terra
+ *
+ * Env:
+ *   PI_BEDROCK_MANTLE_REGION    preferred region (falls back to AWS_REGION, AWS_DEFAULT_REGION)
+ *   PI_BEDROCK_MANTLE_HOST      hostname override, e.g. a private gateway
+ *   AWS_BEARER_TOKEN_BEDROCK    use bearer auth instead of SigV4
+ *   AWS_PROFILE                 named profile for the credential chain
+ */
+
+import { randomBytes } from "node:crypto";
+import { type IncomingMessage, type Server, type ServerResponse, createServer } from "node:http";
+import { Readable } from "node:stream";
+import { defaultProvider } from "@aws-sdk/credential-provider-node";
+import { Hash } from "@smithy/hash-node";
+import { SignatureV4 } from "@smithy/signature-v4";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+
+// =============================================================================
+// Catalog
+// =============================================================================
+
+const PROVIDER_ID = "amazon-bedrock-mantle";
+const SIGV4_SERVICE = "bedrock-mantle";
+const DEFAULT_REGION = "us-east-2";
+/** Mantle paths live under /openai/v1; everything else is rejected by the proxy. */
+const UPSTREAM_PREFIX = "/openai/v1";
+
+/**
+ * Per-model region availability; the first entry is the deterministic fallback
+ * when the requested region can't serve the model.
+ * https://docs.aws.amazon.com/bedrock/latest/userguide/model-cards-openai.html
+ * https://docs.aws.amazon.com/bedrock/latest/userguide/models-region-compatibility.html
+ */
+const MODEL_REGIONS: Record<string, readonly string[]> = {
+	"openai.gpt-5.5": ["us-east-2", "us-east-1"],
+	"openai.gpt-5.6-sol": ["us-east-2", "us-east-1"],
+	"openai.gpt-5.6-terra": ["us-east-2", "us-east-1", "us-west-2"],
+	"openai.gpt-5.6-luna": ["us-east-2", "us-east-1", "us-west-2"],
+};
+
+/**
+ * Thinking maps mirror pi's native OpenAI catalog for the same models: `off`
+ * maps to effort `none`, `minimal` is unsupported, and only 5.6 exposes `max`.
+ */
+const GPT_5_5_THINKING = {
+	off: "none",
+	minimal: null,
+	low: "low",
+	medium: "medium",
+	high: "high",
+	xhigh: "xhigh",
+	max: null,
+} as const;
+
+const GPT_5_6_THINKING = { ...GPT_5_5_THINKING, max: "max" } as const;
+
+interface MantleModel {
+	id: string;
+	name: string;
+	cost: { input: number; output: number; cacheRead: number; cacheWrite: number };
+	contextWindow: number;
+	maxTokens: number;
+	thinkingLevelMap: Record<string, string | null>;
+}
+
+const MODELS: MantleModel[] = [
+	{
+		id: "openai.gpt-5.6-sol",
+		name: "GPT-5.6 Sol (Bedrock Mantle)",
+		cost: { input: 5, output: 30, cacheRead: 0.5, cacheWrite: 6.25 },
+		contextWindow: 272000,
+		maxTokens: 128000,
+		thinkingLevelMap: { ...GPT_5_6_THINKING },
+	},
+	{
+		id: "openai.gpt-5.6-terra",
+		name: "GPT-5.6 Terra (Bedrock Mantle)",
+		cost: { input: 2.5, output: 15, cacheRead: 0.25, cacheWrite: 3.125 },
+		contextWindow: 272000,
+		maxTokens: 128000,
+		thinkingLevelMap: { ...GPT_5_6_THINKING },
+	},
+	{
+		id: "openai.gpt-5.6-luna",
+		name: "GPT-5.6 Luna (Bedrock Mantle)",
+		cost: { input: 1, output: 6, cacheRead: 0.1, cacheWrite: 1.25 },
+		contextWindow: 272000,
+		maxTokens: 128000,
+		thinkingLevelMap: { ...GPT_5_6_THINKING },
+	},
+	{
+		id: "openai.gpt-5.5",
+		name: "GPT-5.5 (Bedrock Mantle)",
+		cost: { input: 5.5, output: 33, cacheRead: 0.55, cacheWrite: 0 },
+		contextWindow: 272000,
+		maxTokens: 128000,
+		thinkingLevelMap: { ...GPT_5_5_THINKING },
+	},
+];
+
+/**
+ * Request fields pi's OpenAI Responses path sends that Mantle does not accept.
+ * Dropping them here keeps the native provider code untouched.
+ */
+const UNSUPPORTED_BODY_FIELDS = [
+	"store",
+	"prompt_cache_key",
+	"prompt_cache_retention",
+	"prompt_cache_options",
+	"service_tier",
+] as const;
+
+/** Headers that must never reach the signer (they break SigV4 or leak the placeholder key). */
+const STRIPPED_REQUEST_HEADERS = new Set([
+	"authorization",
+	"host",
+	"connection",
+	"content-length",
+	"transfer-encoding",
+	"accept-encoding",
+	"x-amz-date",
+	"x-amz-security-token",
+	"x-amz-content-sha256",
+	"x-stainless-arch",
+	"x-stainless-lang",
+	"x-stainless-os",
+	"x-stainless-package-version",
+	"x-stainless-runtime",
+	"x-stainless-runtime-version",
+	"x-stainless-retry-count",
+	"x-stainless-timeout",
+	"session_id",
+	"x-client-request-id",
+	"openai-organization",
+	"openai-project",
+]);
+
+/** Response headers that must not be copied back to the local client. */
+const STRIPPED_RESPONSE_HEADERS = new Set(["content-encoding", "content-length", "transfer-encoding", "connection"]);
+
+// =============================================================================
+// Env / endpoint / auth
+// =============================================================================
+
+function env(name: string): string | undefined {
+	const value = process.env[name]?.trim();
+	return value ? value : undefined;
+}
+
+/** Return the region encoded in a standard Mantle hostname. */
+function regionFromMantleHost(host: string): string | undefined {
+	return host.toLowerCase().match(/^bedrock-mantle\.([a-z0-9-]+)\.api\.aws(?::\d+)?$/)?.[1];
+}
+
+/** Validate a hostname override before it is interpolated into an HTTPS URL. */
+function hostOverride(): string | undefined {
+	const host = env("PI_BEDROCK_MANTLE_HOST");
+	if (!host) return undefined;
+	if (host.includes("://") || host.includes("/") || /[\s@?#]/.test(host)) {
+		throw new Error(
+			"PI_BEDROCK_MANTLE_HOST must be a hostname (optionally with a port), not a URL or path",
+		);
+	}
+	return host;
+}
+
+/** Resolve the Mantle host and SigV4 region for a model id. */
+function resolveEndpoint(modelId: string): { host: string; region: string } {
+	const override = hostOverride();
+	const hostRegion = override ? regionFromMantleHost(override) : undefined;
+	if (hostRegion) return { host: override!, region: hostRegion };
+
+	const requested =
+		env("PI_BEDROCK_MANTLE_REGION") ?? env("AWS_REGION") ?? env("AWS_DEFAULT_REGION") ?? undefined;
+	const supported = MODEL_REGIONS[modelId];
+	const region =
+		requested && (!supported || supported.includes(requested))
+			? requested
+			: (supported?.[0] ?? requested ?? DEFAULT_REGION);
+	return { host: override ?? `bedrock-mantle.${region}.api.aws`, region };
+}
+
+function bearerToken(): string | undefined {
+	return env("AWS_BEARER_TOKEN_BEDROCK");
+}
+
+/** SigV4 signers are cached per region+profile; each owns a credential provider. */
+const signers = new Map<string, SignatureV4>();
+
+function getSigner(region: string): SignatureV4 {
+	const profile = env("AWS_PROFILE");
+	const key = `${region}\u0000${profile ?? ""}`;
+	const cached = signers.get(key);
+	if (cached) return cached;
+	const signer = new SignatureV4({
+		service: SIGV4_SERVICE,
+		region,
+		sha256: Hash.bind(null, "sha256"),
+		credentials: defaultProvider(profile ? { profile } : {}),
+	});
+	signers.set(key, signer);
+	return signer;
+}
+
+// =============================================================================
+// Signing proxy
+// =============================================================================
+
+interface ProxyHandle {
+	/** Base URL to hand to pi as the provider `baseUrl`. */
+	baseUrl: string;
+	close(): void;
+}
+
+function readBody(req: IncomingMessage): Promise<Buffer> {
+	return new Promise((resolve, reject) => {
+		const chunks: Buffer[] = [];
+		req.on("data", (chunk: Buffer) => chunks.push(chunk));
+		req.on("end", () => resolve(Buffer.concat(chunks)));
+		req.on("error", reject);
+	});
+}
+
+/**
+ * Strip fields Mantle rejects and return the canonical body plus the model id
+ * used for region routing. Non-JSON bodies pass through untouched.
+ */
+function normalizeBody(raw: Buffer): { body: Buffer; modelId?: string } {
+	if (raw.length === 0) return { body: raw };
+	let parsed: Record<string, unknown>;
+	try {
+		parsed = JSON.parse(raw.toString("utf8"));
+	} catch {
+		return { body: raw };
+	}
+	for (const field of UNSUPPORTED_BODY_FIELDS) delete parsed[field];
+	const modelId = typeof parsed.model === "string" ? parsed.model : undefined;
+	return { body: Buffer.from(JSON.stringify(parsed), "utf8"), modelId };
+}
+
+async function authHeaders(
+	url: URL,
+	body: Buffer,
+	region: string,
+	incoming: Record<string, string>,
+): Promise<Record<string, string>> {
+	const headers: Record<string, string> = { ...incoming, host: url.host };
+	const token = bearerToken();
+	if (token) return { ...headers, authorization: `Bearer ${token}` };
+
+	try {
+		const signed = await getSigner(region).sign({
+			method: "POST",
+			protocol: url.protocol,
+			hostname: url.hostname,
+			...(url.port ? { port: Number(url.port) } : {}),
+			path: url.pathname,
+			query: Object.fromEntries(url.searchParams),
+			headers,
+			body,
+		});
+		return signed.headers as Record<string, string>;
+	} catch (cause) {
+		throw new Error(
+			"Could not resolve AWS credentials for Bedrock Mantle. Log in to your AWS profile " +
+				"(AWS_PROFILE / aws sso login), export static credentials, or set AWS_BEARER_TOKEN_BEDROCK. " +
+				`Cause: ${cause instanceof Error ? cause.message : String(cause)}`,
+		);
+	}
+}
+
+function sendError(res: ServerResponse, status: number, message: string): void {
+	const payload = JSON.stringify({ error: { type: "bedrock_mantle_proxy_error", message } });
+	res.writeHead(status, { "content-type": "application/json" });
+	res.end(payload);
+}
+
+async function handleRequest(token: string, req: IncomingMessage, res: ServerResponse): Promise<void> {
+	// The path token keeps other local processes from using this as an open
+	// AWS-signing relay; the proxy only ever forwards to the Mantle host.
+	const requestPath = req.url ?? "/";
+	if (!requestPath.startsWith(`/${token}/`)) return sendError(res, 403, "Invalid proxy token");
+	const forwardPath = requestPath.slice(token.length + 1);
+	if (!forwardPath.startsWith(`${UPSTREAM_PREFIX}/`)) return sendError(res, 404, `Unsupported path ${forwardPath}`);
+	if (req.method !== "POST") return sendError(res, 405, `Unsupported method ${req.method}`);
+
+	const raw = await readBody(req);
+	const { body, modelId } = normalizeBody(raw);
+	const { host, region } = resolveEndpoint(modelId ?? "");
+	const url = new URL(`https://${host}${forwardPath}`);
+
+	const forwarded: Record<string, string> = {};
+	for (const [name, value] of Object.entries(req.headers)) {
+		const lower = name.toLowerCase();
+		if (STRIPPED_REQUEST_HEADERS.has(lower) || value === undefined) continue;
+		forwarded[lower] = Array.isArray(value) ? value.join(", ") : value;
+	}
+	forwarded["content-type"] = "application/json";
+
+	const abort = new AbortController();
+	// Propagate client disconnects (Esc in pi) to the upstream request.
+	res.on("close", () => {
+		if (!res.writableEnded) abort.abort();
+	});
+
+	let upstream: Response;
+	try {
+		upstream = await fetch(url, {
+			method: "POST",
+			headers: await authHeaders(url, body, region, forwarded),
+			// Uint8Array view keeps the exact bytes that were signed.
+			body: new Uint8Array(body),
+			signal: abort.signal,
+		});
+	} catch (error) {
+		if (abort.signal.aborted) {
+			res.destroy();
+			return;
+		}
+		return sendError(res, 502, error instanceof Error ? error.message : String(error));
+	}
+
+	const responseHeaders: Record<string, string> = {};
+	upstream.headers.forEach((value, name) => {
+		if (!STRIPPED_RESPONSE_HEADERS.has(name.toLowerCase())) responseHeaders[name] = value;
+	});
+	res.writeHead(upstream.status, responseHeaders);
+
+	if (!upstream.body) {
+		res.end();
+		return;
+	}
+	// Stream SSE straight through so pi sees deltas as they arrive.
+	Readable.fromWeb(upstream.body as Parameters<typeof Readable.fromWeb>[0]).pipe(res);
+}
+
+async function startProxy(): Promise<ProxyHandle> {
+	const token = randomBytes(16).toString("hex");
+	const server: Server = createServer((req, res) => {
+		handleRequest(token, req, res).catch((error) => {
+			if (!res.headersSent) sendError(res, 500, error instanceof Error ? error.message : String(error));
+			else res.destroy();
+		});
+	});
+	// Long agent turns: don't let Node time out an in-flight stream.
+	server.requestTimeout = 0;
+	server.headersTimeout = 0;
+	server.timeout = 0;
+	server.keepAliveTimeout = 60_000;
+
+	await new Promise<void>((resolve, reject) => {
+		server.once("error", reject);
+		server.listen(0, "127.0.0.1", () => resolve());
+	});
+	// Never hold the process open on exit.
+	server.unref();
+
+	const address = server.address();
+	if (!address || typeof address === "string") throw new Error("Bedrock Mantle proxy failed to bind a port");
+
+	return {
+		baseUrl: `http://127.0.0.1:${address.port}/${token}${UPSTREAM_PREFIX}`,
+		close: () => server.close(),
+	};
+}
+
+// =============================================================================
+// Extension entry point
+// =============================================================================
+
+/** Mantle overflow wording that pi's built-in overflow patterns don't match. */
+const OVERFLOW_PATTERN =
+	/(maximum context length|context[_ ]length[_ ]exceeded|input (?:is |tokens )?(?:too long|exceeds?)|exceeds the maximum number of tokens)/i;
+
+export default async function (pi: ExtensionAPI) {
+	const proxy = await startProxy();
+
+	pi.registerProvider(PROVIDER_ID, {
+		name: "Amazon Bedrock Mantle",
+		baseUrl: proxy.baseUrl,
+		// Auth happens in the proxy (SigV4 or Bedrock API key); pi still requires a
+		// non-empty key, and the proxy strips this header before signing.
+		apiKey: "aws-sigv4",
+		api: "openai-responses",
+		models: MODELS.map((model) => ({
+			id: model.id,
+			name: model.name,
+			reasoning: true,
+			input: ["text", "image"] as ("text" | "image")[],
+			cost: model.cost,
+			contextWindow: model.contextWindow,
+			maxTokens: model.maxTokens,
+			thinkingLevelMap: model.thinkingLevelMap,
+			compat: {
+				supportsStrictMode: true,
+				// Mantle has no prompt-cache controls or session affinity headers.
+				supportsExplicitPromptCacheMode: false,
+				supportsLongCacheRetention: false,
+				sendSessionAffinityHeaders: false,
+			},
+		})),
+	});
+
+	// Normalize context-overflow errors so pi compacts and retries instead of
+	// failing the turn. Scoped to this provider; rate limits are left alone.
+	pi.on("message_end", (event, ctx) => {
+		const message = event.message;
+		if (message.role !== "assistant" || message.stopReason !== "error") return;
+		if (message.provider !== PROVIDER_ID && ctx.model?.provider !== PROVIDER_ID) return;
+
+		const errorMessage = message.errorMessage ?? "";
+		if (errorMessage.includes("context_length_exceeded")) return;
+		if (!OVERFLOW_PATTERN.test(errorMessage)) return;
+
+		return { message: { ...message, errorMessage: `context_length_exceeded: ${errorMessage}` } };
+	});
+
+	// Diagnostics: endpoint, region, and auth mode as currently resolved.
+	pi.registerCommand("mantle", {
+		description: "Show Bedrock Mantle endpoint, region, and auth mode",
+		handler: async (_args, ctx) => {
+			const profile = env("AWS_PROFILE");
+			const lines = [
+				`auth: ${bearerToken() ? "bearer (AWS_BEARER_TOKEN_BEDROCK)" : `SigV4 (${profile ? `profile ${profile}` : "default credential chain"})`}`,
+				`proxy: ${proxy.baseUrl}`,
+			];
+			for (const model of MODELS) {
+				const { host, region } = resolveEndpoint(model.id);
+				lines.push(`${model.id}: ${region} -> https://${host}${UPSTREAM_PREFIX}`);
+			}
+			ctx.ui.notify(lines.join("\n"), "info");
+		},
+	});
+
+	pi.on("session_shutdown", () => {
+		proxy.close();
+	});
+}
+
+/** Narrow test surface; not used by pi at runtime. */
+export const __testing = {
+	authHeaders,
+	normalizeBody,
+	regionFromMantleHost,
+	resolveEndpoint,
+};

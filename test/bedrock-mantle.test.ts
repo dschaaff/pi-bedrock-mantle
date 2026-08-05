@@ -1,0 +1,135 @@
+import assert from "node:assert/strict";
+import { afterEach, describe, test } from "node:test";
+import { __testing } from "../extensions/bedrock-mantle.ts";
+
+const ENV_KEYS = [
+  "PI_BEDROCK_MANTLE_HOST",
+  "PI_BEDROCK_MANTLE_REGION",
+  "AWS_REGION",
+  "AWS_DEFAULT_REGION",
+  "AWS_BEARER_TOKEN_BEDROCK",
+  "AWS_ACCESS_KEY_ID",
+  "AWS_SECRET_ACCESS_KEY",
+  "AWS_SESSION_TOKEN",
+  "AWS_PROFILE",
+] as const;
+const originalEnv = Object.fromEntries(ENV_KEYS.map((key) => [key, process.env[key]]));
+
+afterEach(() => {
+  for (const key of ENV_KEYS) {
+    const value = originalEnv[key];
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+});
+
+function clearRoutingEnv(): void {
+  for (const key of ENV_KEYS) delete process.env[key];
+}
+
+describe("resolveEndpoint", () => {
+  test("uses the requested region when the model is available there", () => {
+    clearRoutingEnv();
+    process.env.AWS_REGION = "us-west-2";
+    assert.deepEqual(__testing.resolveEndpoint("openai.gpt-5.6-terra"), {
+      host: "bedrock-mantle.us-west-2.api.aws",
+      region: "us-west-2",
+    });
+  });
+
+  test("falls back deterministically when the requested region is unsupported", () => {
+    clearRoutingEnv();
+    process.env.AWS_REGION = "eu-west-1";
+    assert.deepEqual(__testing.resolveEndpoint("openai.gpt-5.6-luna"), {
+      host: "bedrock-mantle.us-east-2.api.aws",
+      region: "us-east-2",
+    });
+  });
+
+  test("signs a standard host override with the region encoded in its hostname", () => {
+    clearRoutingEnv();
+    process.env.AWS_REGION = "us-east-1";
+    process.env.PI_BEDROCK_MANTLE_HOST = "bedrock-mantle.us-west-2.api.aws";
+    assert.deepEqual(__testing.resolveEndpoint("openai.gpt-5.6-terra"), {
+      host: "bedrock-mantle.us-west-2.api.aws",
+      region: "us-west-2",
+    });
+  });
+
+  test("rejects URL and path host overrides", () => {
+    clearRoutingEnv();
+    process.env.PI_BEDROCK_MANTLE_HOST = "https://example.test/openai/v1";
+    assert.throws(
+      () => __testing.resolveEndpoint("openai.gpt-5.5"),
+      /must be a hostname/,
+    );
+  });
+});
+
+describe("authHeaders", () => {
+  test("uses a Bedrock API key as a bearer token without SigV4 headers", async () => {
+    clearRoutingEnv();
+    process.env.AWS_BEARER_TOKEN_BEDROCK = "test-bedrock-key";
+    const headers = await __testing.authHeaders(
+      new URL("https://bedrock-mantle.us-east-1.api.aws/openai/v1/responses"),
+      Buffer.from("{}"),
+      "us-east-1",
+      { "content-type": "application/json" },
+    );
+    assert.equal(headers.authorization, "Bearer test-bedrock-key");
+    assert.equal(headers.host, "bedrock-mantle.us-east-1.api.aws");
+    assert.equal(headers["x-amz-date"], undefined);
+  });
+
+  test("signs with the bedrock-mantle service and endpoint region", async () => {
+    clearRoutingEnv();
+    delete process.env.AWS_BEARER_TOKEN_BEDROCK;
+    delete process.env.AWS_PROFILE;
+    process.env.AWS_ACCESS_KEY_ID = "AKIDEXAMPLE";
+    process.env.AWS_SECRET_ACCESS_KEY = "secret-example";
+    process.env.AWS_SESSION_TOKEN = "session-example";
+    const headers = await __testing.authHeaders(
+      new URL("https://bedrock-mantle.us-west-2.api.aws/openai/v1/responses"),
+      Buffer.from("{}"),
+      "us-west-2",
+      { "content-type": "application/json" },
+    );
+    assert.match(
+      headers.authorization,
+      /Credential=AKIDEXAMPLE\/\d{8}\/us-west-2\/bedrock-mantle\/aws4_request/,
+    );
+    assert.equal(headers["x-amz-security-token"], "session-example");
+    assert.match(headers["x-amz-date"], /^\d{8}T\d{6}Z$/);
+  });
+});
+
+describe("normalizeBody", () => {
+  test("removes unsupported OpenAI request controls and retains the model", () => {
+    const result = __testing.normalizeBody(
+      Buffer.from(JSON.stringify({
+        model: "openai.gpt-5.6-sol",
+        input: [{ role: "user", content: "hello" }],
+        stream: true,
+        store: false,
+        prompt_cache_key: "session",
+        prompt_cache_retention: "24h",
+        prompt_cache_options: { mode: "explicit" },
+        service_tier: "priority",
+      })),
+    );
+
+    assert.equal(result.modelId, "openai.gpt-5.6-sol");
+    assert.deepEqual(JSON.parse(result.body.toString("utf8")), {
+      model: "openai.gpt-5.6-sol",
+      input: [{ role: "user", content: "hello" }],
+      stream: true,
+    });
+  });
+
+  test("passes non-JSON request bytes through unchanged", () => {
+    const body = Buffer.from("not-json");
+    const result = __testing.normalizeBody(body);
+    assert.equal(result.body, body);
+    assert.equal(result.modelId, undefined);
+  });
+});

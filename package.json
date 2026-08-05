@@ -1,0 +1,29 @@
+{
+  "name": "pi-bedrock-mantle",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "pi provider extension for Amazon Bedrock Mantle (OpenAI Responses API) — GPT-5.5 and GPT-5.6",
+  "keywords": ["pi-package"],
+  "pi": {
+    "extensions": ["./extensions/bedrock-mantle.ts"]
+  },
+  "scripts": {
+    "check": "tsc --noEmit",
+    "test": "node --experimental-strip-types --test test/*.test.ts",
+    "validate": "npm run check && npm test"
+  },
+  "dependencies": {
+    "@aws-sdk/credential-provider-node": "^3.716.0",
+    "@smithy/hash-node": "^4.0.0",
+    "@smithy/signature-v4": "^5.0.0"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.7.0"
+  }
+}
