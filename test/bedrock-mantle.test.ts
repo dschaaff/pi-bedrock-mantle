@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { afterEach, describe, test } from "node:test";
-import { __testing } from "../extensions/bedrock-mantle.ts";
+import type { ExtensionAPI, ProviderConfig } from "@earendil-works/pi-coding-agent";
+import bedrockMantleExtension, { __testing } from "../extensions/bedrock-mantle.ts";
 
 interface CapturedRequest {
   url: URL;
@@ -48,6 +49,83 @@ afterEach(() => {
 function clearRoutingEnv(): void {
   for (const key of ENV_KEYS) delete process.env[key];
 }
+
+interface CapturedExtension {
+  provider?: { id: string; config: ProviderConfig };
+  command?: { handler: (args: string, ctx: unknown) => Promise<void> | void };
+  shutdown?: () => Promise<void> | void;
+}
+
+function extensionDouble(captured: CapturedExtension): ExtensionAPI {
+  return {
+    registerProvider(id: string, config: ProviderConfig) {
+      captured.provider = { id, config };
+    },
+    registerCommand(_name: string, command: CapturedExtension["command"]) {
+      captured.command = command;
+    },
+    on(name: string, handler: (...args: unknown[]) => unknown) {
+      if (name === "session_shutdown") {
+        captured.shutdown = () => {
+          handler({ reason: "quit" }, {});
+        };
+      }
+    },
+  } as unknown as ExtensionAPI;
+}
+
+describe("provider registration", () => {
+  test("registers GPT and Claude models with their native APIs and base URLs", async () => {
+    clearRoutingEnv();
+    const captured: CapturedExtension = {};
+    await bedrockMantleExtension(extensionDouble(captured));
+    try {
+      assert.equal(captured.provider?.id, "amazon-bedrock-mantle");
+      const config = captured.provider!.config;
+      assert.equal(config.api, "openai-responses");
+      assert.match(config.baseUrl!, /\/openai\/v1$/);
+
+      const gpt = config.models!.find((model) => model.id === "openai.gpt-5.6-sol")!;
+      const sonnet = config.models!.find((model) => model.id === "anthropic.claude-sonnet-5")!;
+      const opus = config.models!.find((model) => model.id === "anthropic.claude-opus-5")!;
+
+      assert.equal(gpt.api, undefined);
+      assert.equal(gpt.baseUrl, undefined);
+      assert.equal(gpt.api ?? config.api, "openai-responses");
+      assert.equal(gpt.baseUrl ?? config.baseUrl, config.baseUrl);
+      assert.equal(sonnet.api, "anthropic-messages");
+      assert.match(sonnet.baseUrl!, /\/anthropic$/);
+      assert.equal(opus.api, "anthropic-messages");
+      assert.deepEqual(opus.compat, __testing.models.find((model) => model.id === opus.id)!.compat);
+    } finally {
+      await captured.shutdown?.();
+    }
+  });
+
+  test("reports local proxy and native upstream paths without resolving credentials", async () => {
+    clearRoutingEnv();
+    const captured: CapturedExtension = {};
+    await bedrockMantleExtension(extensionDouble(captured));
+    try {
+      const notifications: string[] = [];
+      await captured.command!.handler("", {
+        ui: {
+          notify(message: string) {
+            notifications.push(message);
+          },
+        },
+      } as never);
+
+      const output = notifications.join("\n");
+      assert.match(output, /proxy openai: http:\/\/127\.0\.0\.1:\d+\/.+\/openai\/v1/);
+      assert.match(output, /proxy anthropic: http:\/\/127\.0\.0\.1:\d+\/.+\/anthropic/);
+      assert.match(output, /openai\.gpt-5\.6-sol: us-east-2 -> https:\/\/bedrock-mantle\.us-east-2\.api\.aws\/openai\/v1\/responses/);
+      assert.match(output, /anthropic\.claude-sonnet-5: us-east-1 -> https:\/\/bedrock-mantle\.us-east-1\.api\.aws\/anthropic\/v1\/messages/);
+    } finally {
+      await captured.shutdown?.();
+    }
+  });
+});
 
 describe("model catalog", () => {
   test("registers Claude 5 models with exact metadata", () => {

@@ -547,17 +547,16 @@ export default async function (pi: ExtensionAPI) {
 		models: MODELS.map((model) => ({
 			id: model.id,
 			name: model.name,
+			...(model.api === "anthropic-messages"
+				? { api: model.api, baseUrl: proxy.anthropicBaseUrl }
+				: {}),
 			reasoning: true,
 			input: ["text", "image"] as ("text" | "image")[],
 			cost: model.cost,
 			contextWindow: model.contextWindow,
 			maxTokens: model.maxTokens,
 			thinkingLevelMap: model.thinkingLevelMap,
-			compat: {
-				...OPENAI_COMPAT,
-				// Mantle has no prompt-cache controls or session affinity headers.
-				sendSessionAffinityHeaders: false,
-			},
+			compat: model.compat,
 		})),
 	});
 
@@ -581,12 +580,16 @@ export default async function (pi: ExtensionAPI) {
 		handler: async (_args, ctx) => {
 			const profile = env("AWS_PROFILE");
 			const lines = [
-				`auth: ${bearerToken() ? "bearer (AWS_BEARER_TOKEN_BEDROCK)" : `SigV4 (${profile ? `profile ${profile}` : "default credential chain"})`}`,
-				`proxy: ${proxy.openAIBaseUrl}`,
+				`auth: ${bearerToken() ? "API key (AWS_BEARER_TOKEN_BEDROCK)" : `SigV4 (${profile ? `profile ${profile}` : "default credential chain"})`}`,
+				`proxy openai: ${proxy.openAIBaseUrl}`,
+				`proxy anthropic: ${proxy.anthropicBaseUrl}`,
 			];
 			for (const model of MODELS) {
 				const { host, region } = resolveEndpoint(model.id);
-				lines.push(`${model.id}: ${region} -> https://${host}${UPSTREAM_PATHS.openai}`);
+				const path = model.api === "anthropic-messages"
+					? UPSTREAM_PATHS.anthropic
+					: UPSTREAM_PATHS.openai;
+				lines.push(`${model.id}: ${region} -> https://${host}${path}`);
 			}
 			ctx.ui.notify(lines.join("\n"), "info");
 		},
