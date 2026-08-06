@@ -263,4 +263,11 @@ describe("normalizeBody", () => {
       assert.equal(result.modelId, undefined);
     }
   });
+
+  test("passes a top-level null Anthropic body through unchanged", () => {
+    const body = Buffer.from("null");
+    const result = __testing.normalizeBody("anthropic", body);
+    assert.equal(result.modelId, undefined);
+    assert.equal(result.body, body);
+  });
 });

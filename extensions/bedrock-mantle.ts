@@ -340,24 +340,29 @@ function readBody(req: IncomingMessage): Promise<Buffer> {
 }
 
 /**
- * Strip fields Mantle rejects and return the canonical body plus the model id
- * used for region routing. Non-JSON bodies pass through untouched.
+ * Extract the model id used for region routing. Field stripping and
+ * canonicalization are OpenAI-only; Anthropic bodies pass through byte-for-byte.
+ * Non-JSON or non-object bodies pass through untouched.
  */
 function normalizeBody(
 	protocol: MantleProtocol,
 	raw: Buffer,
 ): { body: Buffer; modelId?: string } {
 	if (raw.length === 0) return { body: raw };
-	let parsed: Record<string, unknown>;
+	let parsed: unknown;
 	try {
 		parsed = JSON.parse(raw.toString("utf8"));
 	} catch {
 		return { body: raw };
 	}
-	const modelId = typeof parsed.model === "string" ? parsed.model : undefined;
+	if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+		return { body: raw };
+	}
+	const object = parsed as Record<string, unknown>;
+	const modelId = typeof object.model === "string" ? object.model : undefined;
 	if (protocol === "anthropic") return { body: raw, modelId };
-	for (const field of UNSUPPORTED_BODY_FIELDS) delete parsed[field];
-	return { body: Buffer.from(JSON.stringify(parsed), "utf8"), modelId };
+	for (const field of UNSUPPORTED_BODY_FIELDS) delete object[field];
+	return { body: Buffer.from(JSON.stringify(object), "utf8"), modelId };
 }
 
 async function authHeaders(
