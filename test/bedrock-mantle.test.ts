@@ -27,6 +27,67 @@ function clearRoutingEnv(): void {
   for (const key of ENV_KEYS) delete process.env[key];
 }
 
+describe("model catalog", () => {
+  test("registers Claude 5 models with exact metadata", () => {
+    const sonnet = __testing.models.find((model) => model.id === "anthropic.claude-sonnet-5");
+    const opus = __testing.models.find((model) => model.id === "anthropic.claude-opus-5");
+
+    assert.deepEqual(sonnet, {
+      id: "anthropic.claude-sonnet-5",
+      name: "Claude Sonnet 5 (Bedrock Mantle)",
+      api: "anthropic-messages",
+      cost: { input: 2, output: 10, cacheRead: 0.2, cacheWrite: 2.5 },
+      contextWindow: 1_000_000,
+      maxTokens: 128_000,
+      thinkingLevelMap: { xhigh: "xhigh", max: "max" },
+      compat: {
+        forceAdaptiveThinking: true,
+        supportsTemperature: true,
+        supportsEagerToolInputStreaming: true,
+        supportsLongCacheRetention: true,
+        supportsCacheControlOnTools: true,
+        supportsStrictTools: false,
+        supportsToolReferences: false,
+        sendSessionAffinityHeaders: false,
+        allowEmptySignature: false,
+      },
+    });
+
+    assert.deepEqual(opus, {
+      id: "anthropic.claude-opus-5",
+      name: "Claude Opus 5 (Bedrock Mantle)",
+      api: "anthropic-messages",
+      cost: { input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25 },
+      contextWindow: 1_000_000,
+      maxTokens: 128_000,
+      thinkingLevelMap: { xhigh: "xhigh", max: "max" },
+      compat: {
+        forceAdaptiveThinking: true,
+        supportsTemperature: false,
+        supportsEagerToolInputStreaming: true,
+        supportsLongCacheRetention: true,
+        supportsCacheControlOnTools: true,
+        supportsStrictTools: false,
+        supportsToolReferences: false,
+        sendSessionAffinityHeaders: false,
+        allowEmptySignature: false,
+      },
+    });
+  });
+
+  test("preserves the existing GPT catalog", () => {
+    assert.deepEqual(
+      __testing.models.filter((model) => model.api === "openai-responses").map((model) => model.id),
+      [
+        "openai.gpt-5.6-sol",
+        "openai.gpt-5.6-terra",
+        "openai.gpt-5.6-luna",
+        "openai.gpt-5.5",
+      ],
+    );
+  });
+});
+
 describe("resolveEndpoint", () => {
   test("uses the requested region when the model is available there", () => {
     clearRoutingEnv();
@@ -41,6 +102,33 @@ describe("resolveEndpoint", () => {
     clearRoutingEnv();
     process.env.AWS_REGION = "eu-west-1";
     assert.deepEqual(__testing.resolveEndpoint("openai.gpt-5.6-luna"), {
+      host: "bedrock-mantle.us-east-2.api.aws",
+      region: "us-east-2",
+    });
+  });
+
+  test("uses a supported Claude Mantle region", () => {
+    clearRoutingEnv();
+    process.env.AWS_REGION = "eu-west-1";
+    assert.deepEqual(__testing.resolveEndpoint("anthropic.claude-sonnet-5"), {
+      host: "bedrock-mantle.eu-west-1.api.aws",
+      region: "eu-west-1",
+    });
+  });
+
+  test("falls Claude back to us-east-1 from an unsupported region", () => {
+    clearRoutingEnv();
+    process.env.AWS_REGION = "us-east-2";
+    assert.deepEqual(__testing.resolveEndpoint("anthropic.claude-opus-5"), {
+      host: "bedrock-mantle.us-east-1.api.aws",
+      region: "us-east-1",
+    });
+  });
+
+  test("lets a standard host override bypass Claude region clamping", () => {
+    clearRoutingEnv();
+    process.env.PI_BEDROCK_MANTLE_HOST = "bedrock-mantle.us-east-2.api.aws";
+    assert.deepEqual(__testing.resolveEndpoint("anthropic.claude-opus-5"), {
       host: "bedrock-mantle.us-east-2.api.aws",
       region: "us-east-2",
     });

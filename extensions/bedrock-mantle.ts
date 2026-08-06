@@ -42,6 +42,11 @@ import { Readable } from "node:stream";
 import { defaultProvider } from "@aws-sdk/credential-provider-node";
 import { Hash } from "@smithy/hash-node";
 import { SignatureV4 } from "@smithy/signature-v4";
+import type {
+	AnthropicMessagesCompat,
+	OpenAIResponsesCompat,
+	ThinkingLevelMap,
+} from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 // =============================================================================
@@ -65,6 +70,8 @@ const MODEL_REGIONS: Record<string, readonly string[]> = {
 	"openai.gpt-5.6-sol": ["us-east-2", "us-east-1"],
 	"openai.gpt-5.6-terra": ["us-east-2", "us-east-1", "us-west-2"],
 	"openai.gpt-5.6-luna": ["us-east-2", "us-east-1", "us-west-2"],
+	"anthropic.claude-sonnet-5": ["us-east-1", "eu-north-1", "eu-west-1"],
+	"anthropic.claude-opus-5": ["us-east-1", "eu-north-1", "eu-west-1"],
 };
 
 /**
@@ -83,49 +90,115 @@ const GPT_5_5_THINKING = {
 
 const GPT_5_6_THINKING = { ...GPT_5_5_THINKING, max: "max" } as const;
 
-interface MantleModel {
+interface MantleModelBase {
 	id: string;
 	name: string;
 	cost: { input: number; output: number; cacheRead: number; cacheWrite: number };
 	contextWindow: number;
 	maxTokens: number;
-	thinkingLevelMap: Record<string, string | null>;
+	thinkingLevelMap: ThinkingLevelMap;
 }
 
-const MODELS: MantleModel[] = [
+interface OpenAIMantleModel extends MantleModelBase {
+	api: "openai-responses";
+	compat: OpenAIResponsesCompat;
+}
+
+interface AnthropicMantleModel extends MantleModelBase {
+	api: "anthropic-messages";
+	compat: AnthropicMessagesCompat;
+}
+
+export type MantleModel = OpenAIMantleModel | AnthropicMantleModel;
+
+const OPENAI_COMPAT = {
+	supportsStrictMode: true,
+	supportsExplicitPromptCacheMode: false,
+	supportsLongCacheRetention: false,
+} as const satisfies OpenAIResponsesCompat;
+
+const MODELS = [
 	{
 		id: "openai.gpt-5.6-sol",
 		name: "GPT-5.6 Sol (Bedrock Mantle)",
+		api: "openai-responses",
 		cost: { input: 5, output: 30, cacheRead: 0.5, cacheWrite: 6.25 },
-		contextWindow: 272000,
-		maxTokens: 128000,
+		contextWindow: 272_000,
+		maxTokens: 128_000,
 		thinkingLevelMap: { ...GPT_5_6_THINKING },
+		compat: { ...OPENAI_COMPAT },
 	},
 	{
 		id: "openai.gpt-5.6-terra",
 		name: "GPT-5.6 Terra (Bedrock Mantle)",
+		api: "openai-responses",
 		cost: { input: 2.5, output: 15, cacheRead: 0.25, cacheWrite: 3.125 },
-		contextWindow: 272000,
-		maxTokens: 128000,
+		contextWindow: 272_000,
+		maxTokens: 128_000,
 		thinkingLevelMap: { ...GPT_5_6_THINKING },
+		compat: { ...OPENAI_COMPAT },
 	},
 	{
 		id: "openai.gpt-5.6-luna",
 		name: "GPT-5.6 Luna (Bedrock Mantle)",
+		api: "openai-responses",
 		cost: { input: 1, output: 6, cacheRead: 0.1, cacheWrite: 1.25 },
-		contextWindow: 272000,
-		maxTokens: 128000,
+		contextWindow: 272_000,
+		maxTokens: 128_000,
 		thinkingLevelMap: { ...GPT_5_6_THINKING },
+		compat: { ...OPENAI_COMPAT },
 	},
 	{
 		id: "openai.gpt-5.5",
 		name: "GPT-5.5 (Bedrock Mantle)",
+		api: "openai-responses",
 		cost: { input: 5.5, output: 33, cacheRead: 0.55, cacheWrite: 0 },
-		contextWindow: 272000,
-		maxTokens: 128000,
+		contextWindow: 272_000,
+		maxTokens: 128_000,
 		thinkingLevelMap: { ...GPT_5_5_THINKING },
+		compat: { ...OPENAI_COMPAT },
 	},
-];
+	{
+		id: "anthropic.claude-sonnet-5",
+		name: "Claude Sonnet 5 (Bedrock Mantle)",
+		api: "anthropic-messages",
+		cost: { input: 2, output: 10, cacheRead: 0.2, cacheWrite: 2.5 },
+		contextWindow: 1_000_000,
+		maxTokens: 128_000,
+		thinkingLevelMap: { xhigh: "xhigh", max: "max" },
+		compat: {
+			forceAdaptiveThinking: true,
+			supportsTemperature: true,
+			supportsEagerToolInputStreaming: true,
+			supportsLongCacheRetention: true,
+			supportsCacheControlOnTools: true,
+			supportsStrictTools: false,
+			supportsToolReferences: false,
+			sendSessionAffinityHeaders: false,
+			allowEmptySignature: false,
+		},
+	},
+	{
+		id: "anthropic.claude-opus-5",
+		name: "Claude Opus 5 (Bedrock Mantle)",
+		api: "anthropic-messages",
+		cost: { input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25 },
+		contextWindow: 1_000_000,
+		maxTokens: 128_000,
+		thinkingLevelMap: { xhigh: "xhigh", max: "max" },
+		compat: {
+			forceAdaptiveThinking: true,
+			supportsTemperature: false,
+			supportsEagerToolInputStreaming: true,
+			supportsLongCacheRetention: true,
+			supportsCacheControlOnTools: true,
+			supportsStrictTools: false,
+			supportsToolReferences: false,
+			sendSessionAffinityHeaders: false,
+			allowEmptySignature: false,
+		},
+	},
+] as const satisfies readonly MantleModel[];
 
 /**
  * Request fields pi's OpenAI Responses path sends that Mantle does not accept.
@@ -421,10 +494,8 @@ export default async function (pi: ExtensionAPI) {
 			maxTokens: model.maxTokens,
 			thinkingLevelMap: model.thinkingLevelMap,
 			compat: {
-				supportsStrictMode: true,
+				...OPENAI_COMPAT,
 				// Mantle has no prompt-cache controls or session affinity headers.
-				supportsExplicitPromptCacheMode: false,
-				supportsLongCacheRetention: false,
 				sendSessionAffinityHeaders: false,
 			},
 		})),
@@ -469,6 +540,7 @@ export default async function (pi: ExtensionAPI) {
 /** Narrow test surface; not used by pi at runtime. */
 export const __testing = {
 	authHeaders,
+	models: MODELS,
 	normalizeBody,
 	regionFromMantleHost,
 	resolveEndpoint,
