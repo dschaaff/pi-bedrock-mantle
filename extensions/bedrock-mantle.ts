@@ -1,44 +1,39 @@
 /**
- * Amazon Bedrock Mantle provider for pi — OpenAI GPT-5.5 / GPT-5.6.
+ * Amazon Bedrock Mantle provider for pi — OpenAI Responses and Anthropic Messages.
  *
- * Bedrock's Mantle endpoint serves OpenAI's GPT-5.x models over an
- * OpenAI-*Responses*-compatible API at
- * `https://bedrock-mantle.<region>.api.aws/openai/v1`. The built-in
- * `amazon-bedrock` provider can't reach it (it speaks Converse), which is what
- * https://github.com/earendil-works/pi/issues/5363 and
- * https://github.com/earendil-works/pi/pull/6216 are about.
+ * Bedrock Mantle serves OpenAI GPT-5.x models at `/openai/v1/responses` and
+ * Anthropic Claude models at `/anthropic/v1/messages`. The built-in
+ * `amazon-bedrock` provider can't reach these endpoints because it speaks the
+ * Bedrock Runtime Converse protocol.
  *
- * The wire format is plain OpenAI Responses, so the only thing pi is missing is
- * AWS auth: Mantle wants SigV4 (service `bedrock-mantle`) over the request body,
- * and pi's `openai-responses` API only knows how to send a static bearer token.
- *
- * Rather than reimplement message conversion and stream handling (pi's internal
- * `api/*` modules are not importable from extensions, and would break in the
- * compiled binary), this extension starts a tiny loopback proxy that signs each
- * request and forwards it to Mantle, then registers a normal `openai-responses`
- * provider pointed at the proxy. pi's native code path handles reasoning
- * summaries, encrypted reasoning replay, tool calls, usage and cost; the proxy
- * only rewrites auth and drops request fields Mantle rejects.
+ * Rather than reimplement either protocol, this extension starts a token-protected
+ * loopback proxy and registers pi's native `openai-responses` and
+ * `anthropic-messages` implementations against it. The proxy removes unsupported
+ * OpenAI request fields, forwards Anthropic request bytes unchanged, applies AWS
+ * authentication, and streams each upstream response back to pi.
  *
  * Auth resolution, in order:
- *   1. `AWS_BEARER_TOKEN_BEDROCK` (long-lived Bedrock API key) → bearer
- *   2. SigV4 via the default AWS credential chain (`AWS_PROFILE`, env creds,
- *      SSO cache, ECS/EKS/IMDS roles)
+ *   1. `AWS_BEARER_TOKEN_BEDROCK` (long-lived Bedrock API key) → bearer auth for
+ *      OpenAI Responses or `x-api-key` for Anthropic Messages
+ *   2. SigV4 (service `bedrock-mantle`) via the default AWS credential chain
+ *      (`AWS_PROFILE`, environment credentials, SSO cache, ECS/EKS/IMDS roles)
  *
  * Install:
  *   pi install /path/to/pi-bedrock-mantle      # or: pi -e /path/to/pi-bedrock-mantle
  *   pi --provider amazon-bedrock-mantle --model openai.gpt-5.6-terra
+ *   pi --provider amazon-bedrock-mantle --model anthropic.claude-sonnet-5
  *
  * Env:
  *   PI_BEDROCK_MANTLE_REGION    preferred region (falls back to AWS_REGION, AWS_DEFAULT_REGION)
  *   PI_BEDROCK_MANTLE_HOST      hostname override, e.g. a private gateway
- *   AWS_BEARER_TOKEN_BEDROCK    use bearer auth instead of SigV4
+ *   AWS_BEARER_TOKEN_BEDROCK    use protocol-specific API-key auth instead of SigV4
  *   AWS_PROFILE                 named profile for the credential chain
  */
 
 import { randomBytes } from "node:crypto";
 import { type IncomingMessage, type Server, type ServerResponse, createServer } from "node:http";
 import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { defaultProvider } from "@aws-sdk/credential-provider-node";
 import { Hash } from "@smithy/hash-node";
 import { SignatureV4 } from "@smithy/signature-v4";
@@ -283,13 +278,30 @@ function regionFromMantleHost(host: string): string | undefined {
 	return host.toLowerCase().match(/^bedrock-mantle\.([a-z0-9-]+)\.api\.aws(?::\d+)?$/)?.[1];
 }
 
+const HOSTNAME_LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
+
 /** Validate a hostname override before it is interpolated into an HTTPS URL. */
 function hostOverride(): string | undefined {
 	const host = env("PI_BEDROCK_MANTLE_HOST");
 	if (!host) return undefined;
-	if (host.includes("://") || host.includes("/") || /[\s@?#]/.test(host)) {
+	const match = /^([^:]+)(?::([0-9]+))?$/.exec(host);
+	const hostname = match?.[1];
+	const port = match?.[2];
+	const validHostname =
+		hostname !== undefined &&
+		hostname.length <= 253 &&
+		hostname.split(".").every((label) => HOSTNAME_LABEL.test(label));
+	const validPort = port === undefined || Number(port) <= 65_535;
+	if (/[/\\@?#\s]/.test(host) || !match || !validHostname || !validPort) {
 		throw new Error(
-			"PI_BEDROCK_MANTLE_HOST must be a hostname (optionally with a port), not a URL or path",
+			"PI_BEDROCK_MANTLE_HOST must be a hostname (optionally with a numeric port), not a URL or path",
+		);
+	}
+	try {
+		new URL(`https://${host}/`);
+	} catch {
+		throw new Error(
+			"PI_BEDROCK_MANTLE_HOST must be a hostname (optionally with a numeric port), not a URL or path",
 		);
 	}
 	return host;
@@ -431,6 +443,7 @@ function sendError(res: ServerResponse, status: number, message: string): void {
 async function handleRequest(
 	token: string,
 	transport: typeof fetch,
+	activeRequests: Set<AbortController>,
 	req: IncomingMessage,
 	res: ServerResponse,
 ): Promise<void> {
@@ -449,50 +462,63 @@ async function handleRequest(
 	const url = new URL(`https://${host}${classified.pathname}`);
 
 	const abort = new AbortController();
-	// Propagate client disconnects (Esc in pi) to the upstream request.
-	res.on("close", () => {
+	const abortOnClientClose = () => {
 		if (!res.writableEnded) abort.abort();
-	});
+	};
+	activeRequests.add(abort);
+	// Propagate client disconnects (Esc in pi) to the upstream request.
+	res.on("close", abortOnClientClose);
 
-	let upstream: Response;
 	try {
-		upstream = await transport(url, {
-			method: "POST",
-			headers: await authHeaders(classified.protocol, url, body, region, {
-				...req.headers,
-				"content-type": "application/json",
-			}),
-			// Uint8Array view keeps the exact bytes that were signed.
-			body: new Uint8Array(body),
-			signal: abort.signal,
+		let upstream: Response;
+		try {
+			upstream = await transport(url, {
+				method: "POST",
+				headers: await authHeaders(classified.protocol, url, body, region, {
+					...req.headers,
+					"content-type": "application/json",
+				}),
+				// Uint8Array view keeps the exact bytes that were signed.
+				body: new Uint8Array(body),
+				signal: abort.signal,
+			});
+		} catch (error) {
+			if (abort.signal.aborted) {
+				res.destroy();
+				return;
+			}
+			return sendError(res, 502, error instanceof Error ? error.message : String(error));
+		}
+
+		const responseHeaders: Record<string, string> = {};
+		upstream.headers.forEach((value, name) => {
+			if (!STRIPPED_RESPONSE_HEADERS.has(name.toLowerCase())) responseHeaders[name] = value;
 		});
-	} catch (error) {
-		if (abort.signal.aborted) {
-			res.destroy();
+		res.writeHead(upstream.status, responseHeaders);
+
+		if (!upstream.body) {
+			res.end();
 			return;
 		}
-		return sendError(res, 502, error instanceof Error ? error.message : String(error));
+		// Stream SSE straight through so pi sees deltas as they arrive. Awaiting
+		// pipeline contains source errors and destroys the local response.
+		try {
+			await pipeline(Readable.fromWeb(upstream.body as Parameters<typeof Readable.fromWeb>[0]), res);
+		} catch {
+			res.destroy();
+		}
+	} finally {
+		res.off("close", abortOnClientClose);
+		activeRequests.delete(abort);
 	}
-
-	const responseHeaders: Record<string, string> = {};
-	upstream.headers.forEach((value, name) => {
-		if (!STRIPPED_RESPONSE_HEADERS.has(name.toLowerCase())) responseHeaders[name] = value;
-	});
-	res.writeHead(upstream.status, responseHeaders);
-
-	if (!upstream.body) {
-		res.end();
-		return;
-	}
-	// Stream SSE straight through so pi sees deltas as they arrive.
-	Readable.fromWeb(upstream.body as Parameters<typeof Readable.fromWeb>[0]).pipe(res);
 }
 
 async function startProxy(options: StartProxyOptions = {}): Promise<ProxyHandle> {
 	const token = options.token ?? randomBytes(16).toString("hex");
 	const transport = options.transport ?? fetch;
+	const activeRequests = new Set<AbortController>();
 	const server: Server = createServer((req, res) => {
-		handleRequest(token, transport, req, res).catch((error) => {
+		handleRequest(token, transport, activeRequests, req, res).catch((error) => {
 			if (!res.headersSent) {
 				sendError(res, 500, error instanceof Error ? error.message : String(error));
 			} else {
@@ -519,10 +545,17 @@ async function startProxy(options: StartProxyOptions = {}): Promise<ProxyHandle>
 	}
 
 	const localRoot = `http://127.0.0.1:${address.port}/${token}`;
+	let closed = false;
 	return {
 		openAIBaseUrl: `${localRoot}/openai/v1`,
 		anthropicBaseUrl: `${localRoot}/anthropic`,
-		close: () => server.close(),
+		close: () => {
+			if (closed) return;
+			closed = true;
+			for (const controller of activeRequests) controller.abort();
+			server.close();
+			server.closeAllConnections();
+		},
 	};
 }
 

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { afterEach, describe, test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import type { ExtensionAPI, ProviderConfig } from "@earendil-works/pi-coding-agent";
 import bedrockMantleExtension, { __testing } from "../extensions/bedrock-mantle.ts";
 
@@ -272,13 +273,35 @@ describe("resolveEndpoint", () => {
     });
   });
 
-  test("rejects URL and path host overrides", () => {
+  test("rejects URL metacharacters and non-host override forms", () => {
+    const invalidOverrides = [
+      "example.test/path",
+      "example.test\\path",
+      "user@example.test",
+      "example.test?query=1",
+      "example.test#fragment",
+      "https://example.test/path",
+    ];
+
+    for (const override of invalidOverrides) {
+      clearRoutingEnv();
+      process.env.PI_BEDROCK_MANTLE_HOST = override;
+      assert.throws(
+        () => __testing.resolveEndpoint("openai.gpt-5.5"),
+        /must be a hostname/,
+        override,
+      );
+    }
+  });
+
+  test("accepts a private hostname with a numeric port", () => {
     clearRoutingEnv();
-    process.env.PI_BEDROCK_MANTLE_HOST = "https://example.test/openai/v1";
-    assert.throws(
-      () => __testing.resolveEndpoint("openai.gpt-5.5"),
-      /must be a hostname/,
-    );
+    process.env.PI_BEDROCK_MANTLE_HOST = "mantle.internal:8443";
+    process.env.AWS_REGION = "us-west-2";
+    assert.deepEqual(__testing.resolveEndpoint("openai.gpt-5.6-terra"), {
+      host: "mantle.internal:8443",
+      region: "us-west-2",
+    });
   });
 });
 
@@ -456,6 +479,138 @@ describe("signing proxy", () => {
     } finally {
       proxy.close();
     }
+  });
+
+  test("rejects unsafe host overrides before calling the upstream transport", async () => {
+    clearRoutingEnv();
+    process.env.AWS_BEARER_TOKEN_BEDROCK = "test-bedrock-key";
+    const calls: CapturedRequest[] = [];
+    const proxy = await __testing.startProxy({
+      token: "fixed-test-token",
+      transport: capturingTransport(calls),
+    });
+    const invalidOverrides = [
+      "example.test/path",
+      "example.test\\path",
+      "user@example.test",
+      "example.test?query=1",
+      "example.test#fragment",
+      "https://example.test/path",
+    ];
+
+    try {
+      for (const override of invalidOverrides) {
+        process.env.PI_BEDROCK_MANTLE_HOST = override;
+        const response = await fetch(`${proxy.openAIBaseUrl}/responses`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ model: "openai.gpt-5.5", input: "hello" }),
+        });
+        assert.equal(response.status, 500, override);
+        assert.match(await response.text(), /must be a hostname/, override);
+      }
+      assert.equal(calls.length, 0);
+    } finally {
+      proxy.close();
+    }
+  });
+
+  test("contains a midstream upstream error and can close without leaking the server", async () => {
+    clearRoutingEnv();
+    process.env.AWS_BEARER_TOKEN_BEDROCK = "test-bedrock-key";
+    const transport = (async () => {
+      let sentChunk = false;
+      const body = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (!sentChunk) {
+            sentChunk = true;
+            controller.enqueue(new TextEncoder().encode("partial"));
+            return;
+          }
+          controller.error(new Error("injected midstream failure"));
+        },
+      });
+      return new Response(body, { status: 200 });
+    }) as typeof fetch;
+    const proxy = await __testing.startProxy({
+      token: "fixed-test-token",
+      transport,
+    });
+
+    try {
+      await assert.rejects(async () => {
+        const response = await fetch(`${proxy.openAIBaseUrl}/responses`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ model: "openai.gpt-5.5", input: "hello" }),
+        });
+        await response.text();
+      });
+
+      proxy.close();
+      proxy.close();
+      await assert.rejects(fetch(`${proxy.openAIBaseUrl}/responses`, {
+        method: "POST",
+        body: "{}",
+      }));
+    } finally {
+      proxy.close();
+    }
+  });
+
+  test("close aborts an in-flight upstream request and settles the local request", async () => {
+    clearRoutingEnv();
+    process.env.AWS_BEARER_TOKEN_BEDROCK = "test-bedrock-key";
+    let transportSignal: AbortSignal | undefined;
+    let releaseTransport!: () => void;
+    let markTransportStarted!: () => void;
+    const transportStarted = new Promise<void>((resolve) => {
+      markTransportStarted = resolve;
+    });
+    const transport = (async (_input, init) => {
+      const signal = init?.signal;
+      assert.ok(signal);
+      transportSignal = signal;
+      markTransportStarted();
+      return await new Promise<Response>((resolve, reject) => {
+        releaseTransport = () => resolve(new Response("released"));
+        signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+      });
+    }) as typeof fetch;
+    const proxy = await __testing.startProxy({
+      token: "fixed-test-token",
+      transport,
+    });
+    const localRequest = fetch(`${proxy.openAIBaseUrl}/responses`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "openai.gpt-5.5", input: "hello" }),
+    }).then(
+      async (response) => {
+        await response.arrayBuffer();
+        return "fulfilled" as const;
+      },
+      () => "rejected" as const,
+    );
+
+    await transportStarted;
+    proxy.close();
+    proxy.close();
+
+    const timeout = Symbol("timeout");
+    const outcome = await Promise.race([
+      localRequest,
+      delay(1_000).then(() => timeout),
+    ]);
+    if (outcome === timeout) {
+      releaseTransport();
+      await localRequest;
+    }
+
+    assert.ok(transportSignal);
+    assert.equal(transportSignal.aborted, true);
+    assert.notEqual(outcome, timeout, "local request did not settle after proxy close");
+    assert.equal(outcome, "rejected");
   });
 });
 
