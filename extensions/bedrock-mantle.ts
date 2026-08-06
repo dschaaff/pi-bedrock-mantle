@@ -338,9 +338,14 @@ function getSigner(region: string): SignatureV4 {
 // =============================================================================
 
 interface ProxyHandle {
-	/** Base URL to hand to pi as the provider `baseUrl`. */
-	baseUrl: string;
+	openAIBaseUrl: string;
+	anthropicBaseUrl: string;
 	close(): void;
+}
+
+interface StartProxyOptions {
+	transport?: typeof fetch;
+	token?: string;
 }
 
 function readBody(req: IncomingMessage): Promise<Buffer> {
@@ -423,20 +428,25 @@ function sendError(res: ServerResponse, status: number, message: string): void {
 	res.end(payload);
 }
 
-async function handleRequest(token: string, req: IncomingMessage, res: ServerResponse): Promise<void> {
+async function handleRequest(
+	token: string,
+	transport: typeof fetch,
+	req: IncomingMessage,
+	res: ServerResponse,
+): Promise<void> {
 	// The path token keeps other local processes from using this as an open
 	// AWS-signing relay; the proxy only ever forwards to the Mantle host.
 	const requestPath = req.url ?? "/";
 	if (!requestPath.startsWith(`/${token}/`)) return sendError(res, 403, "Invalid proxy token");
-	const forwardPath = requestPath.slice(token.length + 1);
-	const target = classifyUpstreamTarget(forwardPath);
-	if (!target) return sendError(res, 404, `Unsupported path ${forwardPath}`);
+	const forwardTarget = requestPath.slice(token.length + 1);
+	const classified = classifyUpstreamTarget(forwardTarget);
+	if (!classified) return sendError(res, 404, `Unsupported path ${forwardTarget}`);
 	if (req.method !== "POST") return sendError(res, 405, `Unsupported method ${req.method}`);
 
 	const raw = await readBody(req);
-	const { body, modelId } = normalizeBody(target.protocol, raw);
+	const { body, modelId } = normalizeBody(classified.protocol, raw);
 	const { host, region } = resolveEndpoint(modelId ?? "");
-	const url = new URL(`https://${host}${target.pathname}`);
+	const url = new URL(`https://${host}${classified.pathname}`);
 
 	const abort = new AbortController();
 	// Propagate client disconnects (Esc in pi) to the upstream request.
@@ -446,9 +456,9 @@ async function handleRequest(token: string, req: IncomingMessage, res: ServerRes
 
 	let upstream: Response;
 	try {
-		upstream = await fetch(url, {
+		upstream = await transport(url, {
 			method: "POST",
-			headers: await authHeaders(target.protocol, url, body, region, {
+			headers: await authHeaders(classified.protocol, url, body, region, {
 				...req.headers,
 				"content-type": "application/json",
 			}),
@@ -478,12 +488,16 @@ async function handleRequest(token: string, req: IncomingMessage, res: ServerRes
 	Readable.fromWeb(upstream.body as Parameters<typeof Readable.fromWeb>[0]).pipe(res);
 }
 
-async function startProxy(): Promise<ProxyHandle> {
-	const token = randomBytes(16).toString("hex");
+async function startProxy(options: StartProxyOptions = {}): Promise<ProxyHandle> {
+	const token = options.token ?? randomBytes(16).toString("hex");
+	const transport = options.transport ?? fetch;
 	const server: Server = createServer((req, res) => {
-		handleRequest(token, req, res).catch((error) => {
-			if (!res.headersSent) sendError(res, 500, error instanceof Error ? error.message : String(error));
-			else res.destroy();
+		handleRequest(token, transport, req, res).catch((error) => {
+			if (!res.headersSent) {
+				sendError(res, 500, error instanceof Error ? error.message : String(error));
+			} else {
+				res.destroy();
+			}
 		});
 	});
 	// Long agent turns: don't let Node time out an in-flight stream.
@@ -500,11 +514,14 @@ async function startProxy(): Promise<ProxyHandle> {
 	server.unref();
 
 	const address = server.address();
-	if (!address || typeof address === "string") throw new Error("Bedrock Mantle proxy failed to bind a port");
+	if (!address || typeof address === "string") {
+		throw new Error("Bedrock Mantle proxy failed to bind a port");
+	}
 
+	const localRoot = `http://127.0.0.1:${address.port}/${token}`;
 	return {
-		// The OpenAI client appends /responses to its configured base URL.
-		baseUrl: `http://127.0.0.1:${address.port}/${token}${UPSTREAM_PATHS.openai.replace(/\/responses$/, "")}`,
+		openAIBaseUrl: `${localRoot}/openai/v1`,
+		anthropicBaseUrl: `${localRoot}/anthropic`,
 		close: () => server.close(),
 	};
 }
@@ -522,7 +539,7 @@ export default async function (pi: ExtensionAPI) {
 
 	pi.registerProvider(PROVIDER_ID, {
 		name: "Amazon Bedrock Mantle",
-		baseUrl: proxy.baseUrl,
+		baseUrl: proxy.openAIBaseUrl,
 		// Auth happens in the proxy (SigV4 or Bedrock API key); pi still requires a
 		// non-empty key, and the proxy strips this header before signing.
 		apiKey: "aws-sigv4",
@@ -565,7 +582,7 @@ export default async function (pi: ExtensionAPI) {
 			const profile = env("AWS_PROFILE");
 			const lines = [
 				`auth: ${bearerToken() ? "bearer (AWS_BEARER_TOKEN_BEDROCK)" : `SigV4 (${profile ? `profile ${profile}` : "default credential chain"})`}`,
-				`proxy: ${proxy.baseUrl}`,
+				`proxy: ${proxy.openAIBaseUrl}`,
 			];
 			for (const model of MODELS) {
 				const { host, region } = resolveEndpoint(model.id);
@@ -588,5 +605,6 @@ export const __testing = {
 	models: MODELS,
 	normalizeBody,
 	regionFromMantleHost,
+	startProxy,
 	resolveEndpoint,
 };

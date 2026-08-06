@@ -2,6 +2,28 @@ import assert from "node:assert/strict";
 import { afterEach, describe, test } from "node:test";
 import { __testing } from "../extensions/bedrock-mantle.ts";
 
+interface CapturedRequest {
+  url: URL;
+  method: string;
+  headers: Headers;
+  body: Buffer;
+}
+
+function capturingTransport(calls: CapturedRequest[]): typeof fetch {
+  return (async (input, init) => {
+    calls.push({
+      url: new URL(String(input)),
+      method: init?.method ?? "GET",
+      headers: new Headers(init?.headers),
+      body: Buffer.from(init?.body as Uint8Array),
+    });
+    return new Response(JSON.stringify({ forwarded: calls.length }), {
+      status: 202,
+      headers: { "content-type": "application/json", "x-upstream-test": "yes" },
+    });
+  }) as typeof fetch;
+}
+
 const ENV_KEYS = [
   "PI_BEDROCK_MANTLE_HOST",
   "PI_BEDROCK_MANTLE_REGION",
@@ -269,6 +291,93 @@ describe("authHeaders", () => {
     );
     assert.equal(headers["x-api-key"], undefined);
     assert.equal(headers["anthropic-version"], "2023-06-01");
+  });
+});
+
+describe("signing proxy", () => {
+  test("forwards both protocols with exact paths, bodies, auth, and responses", async () => {
+    clearRoutingEnv();
+    process.env.AWS_BEARER_TOKEN_BEDROCK = "test-bedrock-key";
+    const calls: CapturedRequest[] = [];
+    const proxy = await __testing.startProxy({
+      token: "fixed-test-token",
+      transport: capturingTransport(calls),
+    });
+
+    try {
+      const openAIResponse = await fetch(`${proxy.openAIBaseUrl}/responses`, {
+        method: "POST",
+        headers: {
+          authorization: "Bearer aws-sigv4",
+          "content-type": "application/json",
+          "x-api-key": "placeholder",
+        },
+        body: JSON.stringify({ model: "openai.gpt-5.6-sol", input: "hello", store: false }),
+      });
+
+      const anthropicBody = Buffer.from(`{ "model": "anthropic.claude-opus-5", "max_tokens": 16, "messages": [{"role":"user","content":"hello"}] }`);
+      const anthropicResponse = await fetch(`${proxy.anthropicBaseUrl}/v1/messages`, {
+        method: "POST",
+        headers: {
+          authorization: "Bearer aws-sigv4",
+          "x-api-key": "aws-sigv4",
+          "anthropic-version": "2023-06-01",
+          "content-type": "application/json",
+        },
+        body: anthropicBody,
+      });
+
+      assert.equal(openAIResponse.status, 202);
+      assert.equal(openAIResponse.headers.get("x-upstream-test"), "yes");
+      assert.deepEqual(await openAIResponse.json(), { forwarded: 1 });
+      assert.equal(anthropicResponse.status, 202);
+      assert.deepEqual(await anthropicResponse.json(), { forwarded: 2 });
+
+      assert.equal(calls[0].url.pathname, "/openai/v1/responses");
+      assert.deepEqual(JSON.parse(calls[0].body.toString("utf8")), {
+        model: "openai.gpt-5.6-sol",
+        input: "hello",
+      });
+      assert.equal(calls[0].headers.get("authorization"), "Bearer test-bedrock-key");
+      assert.equal(calls[0].headers.get("x-api-key"), null);
+
+      assert.equal(calls[1].url.pathname, "/anthropic/v1/messages");
+      assert.equal(calls[1].body.equals(anthropicBody), true);
+      assert.equal(calls[1].headers.get("authorization"), null);
+      assert.equal(calls[1].headers.get("x-api-key"), "test-bedrock-key");
+      assert.equal(calls[1].headers.get("anthropic-version"), "2023-06-01");
+    } finally {
+      proxy.close();
+    }
+  });
+
+  test("rejects invalid local proxy requests before reaching the upstream", async () => {
+    clearRoutingEnv();
+    process.env.AWS_BEARER_TOKEN_BEDROCK = "test-bedrock-key";
+    const calls: CapturedRequest[] = [];
+    const proxy = await __testing.startProxy({
+      token: "fixed-test-token",
+      transport: capturingTransport(calls),
+    });
+
+    try {
+      assert.equal((await fetch(proxy.openAIBaseUrl.replace("fixed-test-token", "wrong-token") + "/responses", {
+        method: "POST",
+        body: "{}",
+      })).status, 403);
+      assert.equal((await fetch(proxy.anthropicBaseUrl + "/v1/count_tokens", {
+        method: "POST",
+        body: "{}",
+      })).status, 404);
+      assert.equal((await fetch(proxy.openAIBaseUrl + "/responses?store=false", {
+        method: "POST",
+        body: "{}",
+      })).status, 404);
+      assert.equal((await fetch(proxy.openAIBaseUrl + "/responses", { method: "GET" })).status, 405);
+      assert.equal(calls.length, 0);
+    } finally {
+      proxy.close();
+    }
   });
 });
 
