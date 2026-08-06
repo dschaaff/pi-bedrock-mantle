@@ -128,7 +128,7 @@ dependencies supplied by pi at runtime. Both must be version `0.82.1` or newer.
 
 ## Verified
 
-Against `pi 0.82.1`, AWS SSO profile credentials:
+Previously verified against `pi 0.82.1`, AWS SSO profile credentials:
 
 - `gpt-5.6-terra` — plain completion
 - `gpt-5.5 --thinking high` — reasoning + `bash` tool call round trip
@@ -137,3 +137,11 @@ Against `pi 0.82.1`, AWS SSO profile credentials:
 - `gpt-5.6-luna` — PNG image input
 - standard-host override where host and `AWS_REGION` differ — signed with the host region
 - clean package install, model discovery, TypeScript check, and 8 routing/auth/payload unit tests
+
+On 2026-08-06, verified against `pi 0.84.0` with SigV4 via AWS profile credentials:
+
+- `anthropic.claude-sonnet-5 --thinking high` — streamed response + `bash` tool call round trip returned `mantle-sonnet-ok`
+- `anthropic.claude-opus-5 --thinking xhigh` — streamed response + `bash` tool call round trip returned `mantle-opus-ok`
+- `anthropic.claude-sonnet-5` with `AWS_REGION=us-east-2` — fell back to `us-east-1` and returned `fallback-ok`
+- `anthropic.claude-opus-5` with a `us-east-1` standard-host override and `AWS_REGION=us-east-2` — signed for `us-east-1` and returned `override-ok`
+- `anthropic.claude-sonnet-5` — accepted and described a 1×1 PNG image
