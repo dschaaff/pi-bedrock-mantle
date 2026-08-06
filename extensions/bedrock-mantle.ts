@@ -231,6 +231,7 @@ const UNSUPPORTED_BODY_FIELDS = [
 /** Headers that must never reach the signer (they break SigV4 or leak the placeholder key). */
 const STRIPPED_REQUEST_HEADERS = new Set([
 	"authorization",
+	"x-api-key",
 	"host",
 	"connection",
 	"content-length",
@@ -255,6 +256,18 @@ const STRIPPED_REQUEST_HEADERS = new Set([
 
 /** Response headers that must not be copied back to the local client. */
 const STRIPPED_RESPONSE_HEADERS = new Set(["content-encoding", "content-length", "transfer-encoding", "connection"]);
+
+type RequestHeaderValues = Record<string, string | string[] | undefined>;
+
+function sanitizeRequestHeaders(incoming: RequestHeaderValues): Record<string, string> {
+	const forwarded: Record<string, string> = {};
+	for (const [name, value] of Object.entries(incoming)) {
+		const lower = name.toLowerCase();
+		if (STRIPPED_REQUEST_HEADERS.has(lower) || value === undefined) continue;
+		forwarded[lower] = Array.isArray(value) ? value.join(", ") : value;
+	}
+	return forwarded;
+}
 
 // =============================================================================
 // Env / endpoint / auth
@@ -366,14 +379,22 @@ function normalizeBody(
 }
 
 async function authHeaders(
+	protocol: MantleProtocol,
 	url: URL,
 	body: Buffer,
 	region: string,
-	incoming: Record<string, string>,
+	incoming: RequestHeaderValues,
 ): Promise<Record<string, string>> {
-	const headers: Record<string, string> = { ...incoming, host: url.host };
+	const headers: Record<string, string> = {
+		...sanitizeRequestHeaders(incoming),
+		host: url.host,
+	};
 	const token = bearerToken();
-	if (token) return { ...headers, authorization: `Bearer ${token}` };
+	if (token) {
+		return protocol === "anthropic"
+			? { ...headers, "x-api-key": token }
+			: { ...headers, authorization: `Bearer ${token}` };
+	}
 
 	try {
 		const signed = await getSigner(region).sign({
@@ -417,14 +438,6 @@ async function handleRequest(token: string, req: IncomingMessage, res: ServerRes
 	const { host, region } = resolveEndpoint(modelId ?? "");
 	const url = new URL(`https://${host}${target.pathname}`);
 
-	const forwarded: Record<string, string> = {};
-	for (const [name, value] of Object.entries(req.headers)) {
-		const lower = name.toLowerCase();
-		if (STRIPPED_REQUEST_HEADERS.has(lower) || value === undefined) continue;
-		forwarded[lower] = Array.isArray(value) ? value.join(", ") : value;
-	}
-	forwarded["content-type"] = "application/json";
-
 	const abort = new AbortController();
 	// Propagate client disconnects (Esc in pi) to the upstream request.
 	res.on("close", () => {
@@ -435,7 +448,10 @@ async function handleRequest(token: string, req: IncomingMessage, res: ServerRes
 	try {
 		upstream = await fetch(url, {
 			method: "POST",
-			headers: await authHeaders(url, body, region, forwarded),
+			headers: await authHeaders(target.protocol, url, body, region, {
+				...req.headers,
+				"content-type": "application/json",
+			}),
 			// Uint8Array view keeps the exact bytes that were signed.
 			body: new Uint8Array(body),
 			signal: abort.signal,
@@ -567,6 +583,7 @@ export default async function (pi: ExtensionAPI) {
 /** Narrow test surface; not used by pi at runtime. */
 export const __testing = {
 	authHeaders,
+	sanitizeRequestHeaders,
 	classifyUpstreamTarget,
 	models: MODELS,
 	normalizeBody,

@@ -182,22 +182,69 @@ describe("resolveEndpoint", () => {
   });
 });
 
+describe("sanitizeRequestHeaders", () => {
+  test("removes credentials, stale signing headers, and hop-by-hop request headers", () => {
+    const headers = __testing.sanitizeRequestHeaders({
+      authorization: "Bearer caller-token",
+      "x-api-key": "caller-key",
+      host: "caller.example",
+      connection: "keep-alive",
+      "content-length": "42",
+      "transfer-encoding": "chunked",
+      "x-amz-date": "20260806T000000Z",
+      "x-amz-security-token": "caller-session",
+      "x-amz-content-sha256": "caller-hash",
+      "content-type": "application/json",
+      "anthropic-version": ["2023-06-01", "2024-01-01"],
+      ignored: undefined,
+    });
+
+    assert.deepEqual(headers, {
+      "content-type": "application/json",
+      "anthropic-version": "2023-06-01, 2024-01-01",
+    });
+  });
+});
+
 describe("authHeaders", () => {
-  test("uses a Bedrock API key as a bearer token without SigV4 headers", async () => {
+  test("uses bearer auth for OpenAI and removes placeholder credentials", async () => {
     clearRoutingEnv();
     process.env.AWS_BEARER_TOKEN_BEDROCK = "test-bedrock-key";
     const headers = await __testing.authHeaders(
+      "openai",
       new URL("https://bedrock-mantle.us-east-1.api.aws/openai/v1/responses"),
       Buffer.from("{}"),
       "us-east-1",
-      { "content-type": "application/json" },
+      {
+        authorization: "Bearer aws-sigv4",
+        "x-api-key": "aws-sigv4",
+        "content-type": "application/json",
+      },
     );
     assert.equal(headers.authorization, "Bearer test-bedrock-key");
-    assert.equal(headers.host, "bedrock-mantle.us-east-1.api.aws");
-    assert.equal(headers["x-amz-date"], undefined);
+    assert.equal(headers["x-api-key"], undefined);
   });
 
-  test("signs with the bedrock-mantle service and endpoint region", async () => {
+  test("uses x-api-key auth for Anthropic and removes placeholder credentials", async () => {
+    clearRoutingEnv();
+    process.env.AWS_BEARER_TOKEN_BEDROCK = "test-bedrock-key";
+    const headers = await __testing.authHeaders(
+      "anthropic",
+      new URL("https://bedrock-mantle.us-east-1.api.aws/anthropic/v1/messages"),
+      Buffer.from("{}"),
+      "us-east-1",
+      {
+        authorization: "Bearer aws-sigv4",
+        "x-api-key": "aws-sigv4",
+        "anthropic-version": "2023-06-01",
+      },
+    );
+    assert.equal(headers.authorization, undefined);
+    assert.equal(headers["x-api-key"], "test-bedrock-key");
+    assert.equal(headers["anthropic-version"], "2023-06-01");
+  });
+
+  test("signs Anthropic requests with the bedrock-mantle service and endpoint region", async () => {
     clearRoutingEnv();
     delete process.env.AWS_BEARER_TOKEN_BEDROCK;
     delete process.env.AWS_PROFILE;
@@ -205,17 +252,23 @@ describe("authHeaders", () => {
     process.env.AWS_SECRET_ACCESS_KEY = "secret-example";
     process.env.AWS_SESSION_TOKEN = "session-example";
     const headers = await __testing.authHeaders(
-      new URL("https://bedrock-mantle.us-west-2.api.aws/openai/v1/responses"),
+      "anthropic",
+      new URL("https://bedrock-mantle.us-west-2.api.aws/anthropic/v1/messages"),
       Buffer.from("{}"),
       "us-west-2",
-      { "content-type": "application/json" },
+      {
+        "content-type": "application/json",
+        "anthropic-version": "2023-06-01",
+        authorization: "placeholder",
+        "x-api-key": "placeholder",
+      },
     );
     assert.match(
       headers.authorization,
       /Credential=AKIDEXAMPLE\/\d{8}\/us-west-2\/bedrock-mantle\/aws4_request/,
     );
-    assert.equal(headers["x-amz-security-token"], "session-example");
-    assert.match(headers["x-amz-date"], /^\d{8}T\d{6}Z$/);
+    assert.equal(headers["x-api-key"], undefined);
+    assert.equal(headers["anthropic-version"], "2023-06-01");
   });
 });
 
