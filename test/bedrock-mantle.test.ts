@@ -88,6 +88,34 @@ describe("model catalog", () => {
   });
 });
 
+describe("classifyUpstreamTarget", () => {
+  test("accepts only the two inference paths", () => {
+    assert.deepEqual(__testing.classifyUpstreamTarget("/openai/v1/responses"), {
+      protocol: "openai",
+      pathname: "/openai/v1/responses",
+    });
+    assert.deepEqual(__testing.classifyUpstreamTarget("/anthropic/v1/messages"), {
+      protocol: "anthropic",
+      pathname: "/anthropic/v1/messages",
+    });
+  });
+
+  test("rejects other paths and query strings", () => {
+    for (const target of [
+      "/openai/v1",
+      "/openai/v1/responses/",
+      "/openai/v1/responses?",
+      "/openai/v1/responses?store=false",
+      "/anthropic/v1/messages/",
+      "/anthropic/v1/messages?beta=1",
+      "/anthropic/v1/count_tokens",
+      "/v1/models",
+    ]) {
+      assert.equal(__testing.classifyUpstreamTarget(target), undefined, target);
+    }
+  });
+});
+
 describe("resolveEndpoint", () => {
   test("uses the requested region when the model is available there", () => {
     clearRoutingEnv();
@@ -193,8 +221,7 @@ describe("authHeaders", () => {
 
 describe("normalizeBody", () => {
   test("removes unsupported OpenAI request controls and retains the model", () => {
-    const result = __testing.normalizeBody(
-      Buffer.from(JSON.stringify({
+    const result = __testing.normalizeBody("openai", Buffer.from(JSON.stringify({
         model: "openai.gpt-5.6-sol",
         input: [{ role: "user", content: "hello" }],
         stream: true,
@@ -203,8 +230,7 @@ describe("normalizeBody", () => {
         prompt_cache_retention: "24h",
         prompt_cache_options: { mode: "explicit" },
         service_tier: "priority",
-      })),
-    );
+      })));
 
     assert.equal(result.modelId, "openai.gpt-5.6-sol");
     assert.deepEqual(JSON.parse(result.body.toString("utf8")), {
@@ -214,10 +240,27 @@ describe("normalizeBody", () => {
     });
   });
 
-  test("passes non-JSON request bytes through unchanged", () => {
-    const body = Buffer.from("not-json");
-    const result = __testing.normalizeBody(body);
+  test("extracts the Anthropic model without changing request bytes", () => {
+    const body = Buffer.from(`{
+    "model": "anthropic.claude-opus-5",
+    "thinking": {"type": "adaptive"},
+    "output_config": {"effort": "xhigh"},
+    "service_tier": "standard",
+    "messages": [{"role": "user", "content": [{"type": "text", "text": "hello", "cache_control": {"type": "ephemeral", "ttl": "1h"}}]}],
+    "tools": [{"name": "noop", "eager_input_streaming": true, "cache_control": {"type": "ephemeral"}}]
+  }`);
+
+    const result = __testing.normalizeBody("anthropic", body);
+    assert.equal(result.modelId, "anthropic.claude-opus-5");
     assert.equal(result.body, body);
-    assert.equal(result.modelId, undefined);
+  });
+
+  test("passes non-JSON request bytes through unchanged for both protocols", () => {
+    const body = Buffer.from("not-json");
+    for (const protocol of ["openai", "anthropic"] as const) {
+      const result = __testing.normalizeBody(protocol, body);
+      assert.equal(result.body, body);
+      assert.equal(result.modelId, undefined);
+    }
   });
 });

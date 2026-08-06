@@ -56,8 +56,24 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 const PROVIDER_ID = "amazon-bedrock-mantle";
 const SIGV4_SERVICE = "bedrock-mantle";
 const DEFAULT_REGION = "us-east-2";
-/** Mantle paths live under /openai/v1; everything else is rejected by the proxy. */
-const UPSTREAM_PREFIX = "/openai/v1";
+const UPSTREAM_PATHS = {
+	openai: "/openai/v1/responses",
+	anthropic: "/anthropic/v1/messages",
+} as const;
+
+type MantleProtocol = keyof typeof UPSTREAM_PATHS;
+
+function classifyUpstreamTarget(
+	target: string,
+): { protocol: MantleProtocol; pathname: string } | undefined {
+	if (target === UPSTREAM_PATHS.openai) {
+		return { protocol: "openai", pathname: UPSTREAM_PATHS.openai };
+	}
+	if (target === UPSTREAM_PATHS.anthropic) {
+		return { protocol: "anthropic", pathname: UPSTREAM_PATHS.anthropic };
+	}
+	return undefined;
+}
 
 /**
  * Per-model region availability; the first entry is the deterministic fallback
@@ -327,7 +343,10 @@ function readBody(req: IncomingMessage): Promise<Buffer> {
  * Strip fields Mantle rejects and return the canonical body plus the model id
  * used for region routing. Non-JSON bodies pass through untouched.
  */
-function normalizeBody(raw: Buffer): { body: Buffer; modelId?: string } {
+function normalizeBody(
+	protocol: MantleProtocol,
+	raw: Buffer,
+): { body: Buffer; modelId?: string } {
 	if (raw.length === 0) return { body: raw };
 	let parsed: Record<string, unknown>;
 	try {
@@ -335,8 +354,9 @@ function normalizeBody(raw: Buffer): { body: Buffer; modelId?: string } {
 	} catch {
 		return { body: raw };
 	}
-	for (const field of UNSUPPORTED_BODY_FIELDS) delete parsed[field];
 	const modelId = typeof parsed.model === "string" ? parsed.model : undefined;
+	if (protocol === "anthropic") return { body: raw, modelId };
+	for (const field of UNSUPPORTED_BODY_FIELDS) delete parsed[field];
 	return { body: Buffer.from(JSON.stringify(parsed), "utf8"), modelId };
 }
 
@@ -383,13 +403,14 @@ async function handleRequest(token: string, req: IncomingMessage, res: ServerRes
 	const requestPath = req.url ?? "/";
 	if (!requestPath.startsWith(`/${token}/`)) return sendError(res, 403, "Invalid proxy token");
 	const forwardPath = requestPath.slice(token.length + 1);
-	if (!forwardPath.startsWith(`${UPSTREAM_PREFIX}/`)) return sendError(res, 404, `Unsupported path ${forwardPath}`);
+	const target = classifyUpstreamTarget(forwardPath);
+	if (!target) return sendError(res, 404, `Unsupported path ${forwardPath}`);
 	if (req.method !== "POST") return sendError(res, 405, `Unsupported method ${req.method}`);
 
 	const raw = await readBody(req);
-	const { body, modelId } = normalizeBody(raw);
+	const { body, modelId } = normalizeBody(target.protocol, raw);
 	const { host, region } = resolveEndpoint(modelId ?? "");
-	const url = new URL(`https://${host}${forwardPath}`);
+	const url = new URL(`https://${host}${target.pathname}`);
 
 	const forwarded: Record<string, string> = {};
 	for (const [name, value] of Object.entries(req.headers)) {
@@ -461,7 +482,8 @@ async function startProxy(): Promise<ProxyHandle> {
 	if (!address || typeof address === "string") throw new Error("Bedrock Mantle proxy failed to bind a port");
 
 	return {
-		baseUrl: `http://127.0.0.1:${address.port}/${token}${UPSTREAM_PREFIX}`,
+		// The OpenAI client appends /responses to its configured base URL.
+		baseUrl: `http://127.0.0.1:${address.port}/${token}${UPSTREAM_PATHS.openai.replace(/\/responses$/, "")}`,
 		close: () => server.close(),
 	};
 }
@@ -526,7 +548,7 @@ export default async function (pi: ExtensionAPI) {
 			];
 			for (const model of MODELS) {
 				const { host, region } = resolveEndpoint(model.id);
-				lines.push(`${model.id}: ${region} -> https://${host}${UPSTREAM_PREFIX}`);
+				lines.push(`${model.id}: ${region} -> https://${host}${UPSTREAM_PATHS.openai}`);
 			}
 			ctx.ui.notify(lines.join("\n"), "info");
 		},
@@ -540,6 +562,7 @@ export default async function (pi: ExtensionAPI) {
 /** Narrow test surface; not used by pi at runtime. */
 export const __testing = {
 	authHeaders,
+	classifyUpstreamTarget,
 	models: MODELS,
 	normalizeBody,
 	regionFromMantleHost,
