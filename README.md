@@ -125,3 +125,15 @@ npm test          # unit tests only
 
 `@earendil-works/pi-ai` and `@earendil-works/pi-coding-agent` are peer
 dependencies supplied by pi at runtime. Both must be version `0.82.1` or newer.
+
+## Verified
+
+Against `pi 0.82.1`, AWS SSO profile credentials:
+
+- `gpt-5.6-terra` — plain completion
+- `gpt-5.5 --thinking high` — reasoning + `bash` tool call round trip
+- `gpt-5.6-sol --thinking xhigh` — reasoning + tool call round trip
+- `gpt-5.6-luna` with `AWS_REGION=eu-west-1` — region fallback to `us-east-2`
+- `gpt-5.6-luna` — PNG image input
+- standard-host override where host and `AWS_REGION` differ — signed with the host region
+- clean package install, model discovery, TypeScript check, and 8 routing/auth/payload unit tests
